@@ -239,7 +239,7 @@ fn a_pdf_s_fields_are_listed_and_marks_put_in_a_copy() {
     let put = call(
         &mut server,
         "annotate",
-        json!({"path": path, "marks": [
+        json!({"path": path, "suffix": "signed", "marks": [
             {"what": "text", "text": "Jane Roe", "field": "Name"},
             {"what": "check", "page": 1, "x": 300, "y": 40, "size": 2},
             {"what": "date", "page": 1, "x": 300, "y": 80},
@@ -280,13 +280,21 @@ fn a_pdf_s_fields_are_listed_and_marks_put_in_a_copy() {
     assert!(!text.contains("Jane Roe"), "{text}");
     let dot = json!([{"what": "dot", "page": 1, "x": 20, "y": 20}]);
     // Its own copy, as it left it, is written over.
-    let redrawn = call(&mut server, "annotate", json!({"path": path, "marks": dot}));
+    let redrawn = call(
+        &mut server,
+        "annotate",
+        json!({"path": path, "marks": dot, "suffix": "signed"}),
+    );
     assert_eq!(redrawn["isError"], false, "{redrawn}");
 
     // A copy changed since, as by `A` on screen, or a file it did not make,
     // only if asked.
     std::fs::write(&copy, b"signed on screen").unwrap();
-    let kept = call(&mut server, "annotate", json!({"path": path, "marks": dot}));
+    let kept = call(
+        &mut server,
+        "annotate",
+        json!({"path": path, "marks": dot, "suffix": "signed"}),
+    );
     assert_eq!(kept["isError"], true, "{kept}");
     assert!(said(&kept).contains("`replace`"), "{}", said(&kept));
     assert_eq!(std::fs::read(&copy).unwrap(), b"signed on screen");
@@ -324,7 +332,7 @@ fn a_signature_is_fitted_to_its_field_and_what_cannot_be_put_is_refused() {
     let signed = call(
         &mut server,
         "annotate",
-        json!({"path": path, "signature": ink.to_str().unwrap(), "marks": [
+        json!({"path": path, "suffix": "signed", "signature": ink.to_str().unwrap(), "marks": [
             {"what": "signature", "page": 1, "x": 100, "y": h - 70.},
         ]}),
     );
@@ -335,12 +343,16 @@ fn a_signature_is_fitted_to_its_field_and_what_cannot_be_put_is_refused() {
         said(&signed)
     );
 
-    let refused = |server: &mut Server, args: Value, why: &str| {
+    let refused = |server: &mut Server, mut args: Value, why: &str| {
+        if args.get("name").is_none() {
+            args["suffix"] = json!("signed");
+        }
         let result = call(server, "annotate", args);
         assert_eq!(result["isError"], true, "{result}");
         assert!(said(&result).contains(why), "{}", said(&result));
     };
     refused(&mut server, json!({"path": path, "marks": []}), "`marks`");
+
     refused(
         &mut server,
         json!({"path": path, "marks": [{"what": "text", "text": "名前", "page": 1, "x": 1, "y": 1}]}),
@@ -401,5 +413,253 @@ fn printing_what_cannot_be_printed_is_refused_before_it_is_sent() {
         let result = call(&mut server, "print", args);
         assert_eq!(result["isError"], true, "{result}");
         assert!(said(&result).contains(why), "{}", said(&result));
+    }
+}
+
+#[cfg(feature = "sign")]
+#[test]
+fn the_name_of_the_copy_is_asked_for_each_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = form(dir.path());
+    let mut server = Server::default();
+    let dot = json!([{"what": "dot", "page": 1, "x": 20, "y": 20}]);
+    let unnamed = call(
+        &mut server,
+        "annotate",
+        json!({"path": pdf.to_str().unwrap(), "marks": dot}),
+    );
+    assert_eq!(unnamed["isError"], true, "{unnamed}");
+    let why = said(&unnamed);
+    assert!(why.contains("`suffix`") && why.contains("ask"), "{why}");
+    assert!(!dir.path().join("deck-signed.pdf").exists());
+    let named = json!({"path": pdf.to_str().unwrap(), "marks": dot, "suffix": "-final"});
+    assert_eq!(call(&mut server, "annotate", named)["isError"], false);
+    assert!(dir.path().join("deck-final.pdf").exists());
+}
+
+#[cfg(feature = "sign")]
+#[test]
+fn a_form_s_fields_of_every_kind_are_listed_and_filled_in_a_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = fixture::write_pdf(dir.path(), &fixture::form());
+    let before = std::fs::read(&pdf).unwrap();
+    let path = pdf.to_str().unwrap();
+    let mut server = Server::default();
+    let fields = said(&call(&mut server, "fields", json!({"path": path})));
+    for listed in [
+        "check box \"agree\"",
+        "options \"Yes\"",
+        "radio buttons \"role\"",
+        "\"student\" at [100.0,",
+        "drop-down \"country\"",
+        "= \"Canada\"",
+        "options \"Canada\", \"USA\", \"Mexico\"",
+        "list of many \"toppings\"",
+        "text field \"id\"",
+        "read-only",
+        "text field \"zip\"",
+        "5 cells",
+        "`values`",
+    ] {
+        assert!(fields.contains(listed), "{listed} in {fields}");
+    }
+    let put = call(
+        &mut server,
+        "annotate",
+        json!({"path": path, "suffix": "filled", "values": {
+            "name": "Ada Lovelace", "agree": true, "role": "staff",
+            "country": "Mexico", "toppings": ["Ham", "Olives"],
+        }}),
+    );
+    assert_eq!(put["isError"], false, "{put}");
+    let put = said(&put);
+    assert!(put.contains("filled 5 fields"), "{put}");
+    assert!(put.contains("\"country\" = \"MX\""), "{put}");
+    let copy = dir.path().join("deck-filled.pdf");
+    let filled = std::fs::read(&copy).unwrap();
+    assert!(filled.starts_with(&before));
+    assert_eq!(std::fs::read(&pdf).unwrap(), before);
+    let listed = said(&call(
+        &mut server,
+        "fields",
+        json!({"path": copy.to_str().unwrap()}),
+    ));
+    assert!(listed.contains("= \"Ada Lovelace\""), "{listed}");
+    assert!(listed.contains("= \"staff\""), "{listed}");
+
+    // What a field cannot take is refused, and nothing is written.
+    let refused = call(
+        &mut server,
+        "annotate",
+        json!({"path": path, "suffix": "wrong", "values": {"name": "Ada", "id": "B-2"}}),
+    );
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(said(&refused).contains("read-only"), "{}", said(&refused));
+    assert!(!dir.path().join("deck-wrong.pdf").exists());
+    let odd = call(
+        &mut server,
+        "annotate",
+        json!({"path": path, "suffix": "wrong", "values": {"name": {"a": 1}}}),
+    );
+    assert_eq!(odd["isError"], true, "{odd}");
+    let nothing = call(
+        &mut server,
+        "annotate",
+        json!({"path": path, "suffix": "wrong"}),
+    );
+    assert!(said(&nothing).contains("`values`"), "{}", said(&nothing));
+}
+
+#[cfg(feature = "sign")]
+#[test]
+fn a_printed_form_s_blanks_are_listed_and_marks_fitted_to_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = fixture::write_pdf(dir.path(), &fixture::printed());
+    let path = pdf.to_str().unwrap();
+    let mut server = Server::default();
+    let fields = said(&call(&mut server, "fields", json!({"path": path})));
+    assert!(fields.contains("blank to write on \"Name\""), "{fields}");
+    assert!(fields.contains("box to tick \"I agree\""), "{fields}");
+    let put = call(
+        &mut server,
+        "annotate",
+        json!({"path": path, "suffix": "filled", "marks": [
+            {"what": "text", "text": "Ada", "field": "Name"},
+            {"what": "check", "field": "I agree"},
+        ]}),
+    );
+    assert_eq!(put["isError"], false, "{put}");
+    let put = said(&put);
+    assert!(put.contains("fitted to the blank \"Name\""), "{put}");
+    // The ✓ in the middle of its box, 48 to 58 across and 91 to 101 down.
+    assert!(
+        put.contains("✓ on page 1, over [46.0, 89.0, 60.0, 103.0]"),
+        "{put}"
+    );
+    let filling = call(
+        &mut server,
+        "annotate",
+        json!({"path": path, "suffix": "x", "values": {"Name": "Ada"}}),
+    );
+    assert_eq!(filling["isError"], true);
+    assert!(said(&filling).contains("blank"), "{}", said(&filling));
+}
+
+#[cfg(feature = "sign")]
+#[test]
+fn a_typed_signature_is_put_in_a_script_and_fitted_to_its_blank() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = fixture::write_pdf(dir.path(), &fixture::printed());
+    let path = pdf.to_str().unwrap();
+    let mut server = Server::default();
+    let put = call(
+        &mut server,
+        "annotate",
+        json!({"path": path, "suffix": "signed", "marks": [
+            {"what": "script", "text": "Ada Lovelace", "field": "Name"},
+        ]}),
+    );
+    assert_eq!(put["isError"], false, "{put}");
+    let put = said(&put);
+    assert!(
+        put.contains("\"Ada Lovelace\" typed as a signature"),
+        "{put}"
+    );
+    assert!(put.contains("fitted to the blank \"Name\""), "{put}");
+    let unsaid = call(
+        &mut server,
+        "annotate",
+        json!({"path": path, "suffix": "signed", "marks": [{"what": "script", "x": 10, "y": 10}]}),
+    );
+    assert_eq!(unsaid["isError"], true, "{unsaid}");
+}
+
+#[test]
+fn a_blank_on_a_later_page_is_named_as_fields_lists_it_and_found_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = fixture::write_pdf(dir.path(), &fixture::printed_twice());
+    let path = pdf.to_str().unwrap();
+    let mut server = Server::default();
+    let second = said(&call(
+        &mut server,
+        "fields",
+        json!({"path": path, "page": 2}),
+    ));
+    assert!(second.contains("blank to write on \"Date\""), "{second}");
+    let all = said(&call(&mut server, "fields", json!({"path": path})));
+    assert!(
+        !all.contains("\"Date2\""),
+        "named as on its own page: {all}"
+    );
+    let put = call(
+        &mut server,
+        "annotate",
+        json!({"path": path, "suffix": "dated", "marks": [
+            {"what": "date", "field": "Date", "page": 2},
+        ]}),
+    );
+    assert_eq!(put["isError"], false, "{put}");
+    assert!(said(&put).contains("on page 2"), "{}", said(&put));
+}
+
+#[test]
+fn a_mark_put_at_a_point_is_fitted_to_the_blank_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = fixture::write_pdf(dir.path(), &fixture::printed());
+    let path = pdf.to_str().unwrap();
+    let mut server = Server::default();
+    // Near the box to tick, 48 to 58 across and 91 to 101 down.
+    let put = call(
+        &mut server,
+        "annotate",
+        json!({"path": path, "suffix": "ticked", "marks": [{"what": "check", "x": 51, "y": 94}]}),
+    );
+    assert_eq!(put["isError"], false, "{put}");
+    assert!(
+        said(&put).contains("fitted to the blank \"I agree\""),
+        "{}",
+        said(&put)
+    );
+}
+
+#[test]
+fn a_signature_is_fitted_to_a_read_only_text_field_as_on_paper() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = fixture::write_pdf(dir.path(), &fixture::form());
+    let path = pdf.to_str().unwrap();
+    let mut server = Server::default();
+    let put = call(
+        &mut server,
+        "annotate",
+        json!({"path": path, "suffix": "signed", "marks": [
+            {"what": "script", "text": "Ada", "field": "id"},
+        ]}),
+    );
+    assert_eq!(put["isError"], false, "{put}");
+    assert!(
+        said(&put).contains("fitted to field \"id\""),
+        "{}",
+        said(&put)
+    );
+}
+
+#[test]
+fn a_suffix_names_a_copy_beside_the_pdf_whatever_it_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let pdf = fixture::write_pdf(dir.path(), &fixture::printed());
+    let path = pdf.to_str().unwrap();
+    let stem = pdf.file_stem().unwrap().to_str().unwrap().to_string();
+    let mut server = Server::default();
+    for (suffix, name) in [
+        ("signed.pdf", format!("{stem}-signed.pdf")),
+        ("out/final", format!("{stem}-out-final.pdf")),
+    ] {
+        let put = call(
+            &mut server,
+            "annotate",
+            json!({"path": path, "suffix": suffix, "marks": [{"what": "check", "x": 10, "y": 10}]}),
+        );
+        assert_eq!(put["isError"], false, "{put}");
+        assert!(dir.path().join(&name).exists(), "{name}: {}", said(&put));
     }
 }

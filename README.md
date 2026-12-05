@@ -219,18 +219,24 @@ and print:
 | `text` | a page's text, or every page's; with `source`, the markdown a document is typeset from, its equations in LaTeX |
 | `render` | a page as a PNG, to see its layout, figures and tables |
 | `notes` | read a slide's speaker notes, or write them into the notes file presenter view shows |
-| `fields` | a PDF's form fields to sign or type in, by name and box, and what there is to sign with: the signature kept, what you typed before, the date |
-| `annotate` | put a signature, text, the date, ✓ ✕ ● on a PDF's pages, by point or by form field, in a copy, as `A` does |
+| `fields` | a PDF's form fields of every kind, by name, the words printed beside it and box, with what each holds and can; the blanks printed on a form with no fields; and what there is to sign with: the signature kept, what you typed before, the date |
+| `annotate` | fill a PDF's form fields, and put a signature (an image, or your name typed in a script), text, the date, ✓ ✕ ● on its pages, by point, form field or blank, in a copy, as `A` does |
 | `printers` | the printers CUPS lists, the default first |
 | `print` | print a deck, its pages, copies, sides and scale, as `P` does |
 
-`annotate` draws all the marks it is given afresh on the PDF each call,
-into its copy, `form-signed.pdf` beside `form.pdf` unless it is named, as
-[Annotating and signing](#annotating-and-signing) has it: to move, size
-or take one back, it is called again with the list changed. Points are
+`annotate` fills all the `values` and draws all the marks it is given
+afresh on the PDF each call, into its copy, beside `form.pdf`, named
+with the `suffix` you pick each time (`filled` makes
+`form-filled.pdf`), as [Annotating and signing](#annotating-and-signing)
+has it: to change one, it is called again with the lists changed.
+`values` fill fields by name, as a reader fills them: text, true or
+false for a check box, an option for radio buttons and a drop-down, a
+list for a list of many; all are checked against their fields first,
+and none is written if one cannot be. Points are
 counted from a page's top left as it is shown, as `fields` gives a
 field's box and `render` says how many a pixel is; a signature or text
-put in a form field, or named by its field, is fitted to it. The copy
+put in a form field or a blank printed on a form, or named by it, is
+fitted to it. The copy
 is written over only while it is as `annotate` left it, so one signed on
 screen with `A` is not lost; an ohp showing the copy turns to the first
 mark. What is typed, the sizes and the printer are not kept for next
@@ -562,18 +568,43 @@ are done.
 |---|---|
 | click | put what is picked there: the signature, its left edge where clicked; text, the date, a ✓ ✕ ● |
 | click on what is put | pick it, to drag, size or take back |
+| click on a form field | fill it: a check box switched, a radio button picked, text typed in, a drop-down's options offered |
 | drag | move what is put |
 | wheel over what is put | make it larger, or smaller; elsewhere, turn the pages |
-| `1` to `6`, or a click on the palette | pick the signature, text, the date, ✓, ✕ or ● |
+| `1` to `8`, or a click on the palette | pick the signature, text, the date, ✓, ✕, ●, your name typed as a signature, or its initials |
 | `[` `]` | make the last put, or picked, smaller or larger |
 | Shift and the arrows | nudge it |
-| `u`, `backspace`, `ctrl-z` | take it back |
+| `u`, `backspace`, `ctrl-z` | take it back, or what was filled last |
 | `N` | pick another image of your signature |
 | `P` | print the copy, as it is now |
 | `enter` or `esc` | done: what to call the copy is asked, `form-signed.pdf`, the `signed` picked to type over |
 
 Text typed is put where it was clicked: typed, `tab` offering what you
 typed before, its initials and the date, `enter` putting it.
+
+A form's fields are filled as a reader fills them, not drawn over: a
+click switches a check box or picks a radio button; with text or the
+date picked, a text field is typed in, or filled with today's date; a
+drop-down or a list offers its options on `tab`, a list of many picking
+each, or no longer, on `enter`. The value is written where readers, and
+the programs that collect forms, read it, and the field drawn afresh
+with it. ohp itself does not yet draw a check box's or radio button's
+state, as its renderer cannot: the status line says what it is set to,
+and every other reader shows it.
+
+On a printed form with no fields, the blanks it asks to be filled are
+found as Acrobat finds them, after PdfCraft's way of finding them:
+underscores, lines, empty boxes, rows of comb cells and boxes to tick,
+on a scan read from its picture. They are not added as fields: a
+signature or text put in one is fitted to it, and a ✓ ✕ ● put in a box
+to tick goes in its middle.
+
+With no image of your signature to hand, `7` types your name as one,
+and `8` its initials, as Acrobat's typed signature does: set in a
+handwriting script, Great Vibes (SIL Open Font License), the name you
+typed before offered. It is put, fitted, sized and taken back as the
+signature is, and is text in the copy, sharp at any size, its letters
+found by a search; only those Latin letters WinAnsi has are set.
 
 A signature is fitted in a box 150 points wide and 32 tall, its shape
 kept. Clicked in a form field to sign or type in, it is fitted to that

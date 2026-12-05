@@ -97,7 +97,13 @@ fn marks_are_appended_and_the_original_kept_whole() {
         Mark::new(1, (100., 140.), What::Text("Yongjin Park".into())),
         Mark::new(0, (50., 50.), What::Check),
     ];
-    let signed = stamp(&Original::read(&pdf).unwrap(), &marks, Some(&signature)).unwrap();
+    let signed = stamp(
+        &Original::read(&pdf).unwrap(),
+        &marks,
+        &[],
+        Some(&signature),
+    )
+    .unwrap();
     assert!(signed.starts_with(&pdf), "an incremental update");
     let doc = Document::load_mem(&signed).unwrap();
     let pages = doc.get_pages();
@@ -128,7 +134,7 @@ fn marks_are_appended_and_the_original_kept_whole() {
 fn a_signature_is_needed_to_put_one() {
     let marks = [Mark::new(0, (1., 1.), What::Signature)];
     let original = Original::read(&fixture::pdf(1)).unwrap();
-    assert!(stamp(&original, &marks, None).is_err());
+    assert!(stamp(&original, &marks, &[], None).is_err());
 }
 
 #[test]
@@ -285,11 +291,16 @@ fn with_field(kind: &str, rect: [f32; 4]) -> Vec<u8> {
     out
 }
 
+/// The form of the PDF `pdf`, as it is read.
+fn form_of(pdf: &[u8]) -> Vec<crate::form::FormField> {
+    crate::form::read(&Original::read(pdf).unwrap())
+}
+
 #[test]
 fn a_field_clicked_is_found_as_it_is_shown() {
     let (_, h) = fixture::FRAME;
     let pdf = with_field("Sig", [100., 50., 300., 90.]);
-    let original = Original::read(&pdf).unwrap();
+    let original = form_of(&pdf);
     // Shown from the top: 90 up is h - 90 down.
     let shown = field_at(&original, 0, (150., h - 70.)).unwrap();
     let want = [100., h - 90., 300., h - 50.];
@@ -302,7 +313,7 @@ fn a_field_clicked_is_found_as_it_is_shown() {
     assert_eq!(field_at(&original, 0, (10., 10.)), None);
     assert_eq!(field_at(&original, 1, (150., h - 70.)), None);
     // A checkbox is not a field to sign or type in.
-    let boxed = Original::read(&with_field("Btn", [100., 50., 300., 90.])).unwrap();
+    let boxed = form_of(&with_field("Btn", [100., 50., 300., 90.]));
     assert_eq!(field_at(&boxed, 0, (150., h - 70.)), None);
 }
 
@@ -345,7 +356,7 @@ fn of_fields_near_a_click_the_one_it_is_in_is_taken() {
     page.set("Annots", annots);
     let mut pdf = Vec::new();
     doc.save_to(&mut pdf).unwrap();
-    let original = Original::read(&pdf).unwrap();
+    let original = form_of(&pdf);
     // In the lower one, within 8 points of the upper.
     let got = field_at(&original, 0, (150., h - 112.)).unwrap();
     assert!((got[3] - (h - 100.)).abs() < 0.01, "{got:?}");
@@ -353,10 +364,9 @@ fn of_fields_near_a_click_the_one_it_is_in_is_taken() {
 
 #[test]
 fn a_hidden_empty_or_signed_field_is_not_one_to_put_in() {
-    let open = Original::read(&with_field("Sig", [100., 50., 300., 90.])).unwrap();
+    let open = form_of(&with_field("Sig", [100., 50., 300., 90.]));
     assert_eq!(fields(&open, 0).len(), 1);
-    assert_eq!(all_fields(&open), vec![fields(&open, 0)]);
-    let empty = Original::read(&with_field("Sig", [0., 0., 0., 0.])).unwrap();
+    let empty = form_of(&with_field("Sig", [0., 0., 0., 0.]));
     assert!(fields(&empty, 0).is_empty());
     for (key, value) in [
         ("F", Object::Integer(2)),
@@ -373,9 +383,80 @@ fn a_hidden_empty_or_signed_field_is_not_one_to_put_in() {
             .set(key, value);
         let mut out = Vec::new();
         doc.save_to(&mut out).unwrap();
-        assert!(
-            fields(&Original::read(&out).unwrap(), 0).is_empty(),
-            "{key}"
-        );
+        assert!(fields(&form_of(&out), 0).is_empty(), "{key}");
     }
+}
+
+#[test]
+fn a_typed_signature_is_set_in_its_script_embedded_and_read_back() {
+    let pdf = fixture::with(&[""]);
+    let marks = [Mark::new(
+        0,
+        (60., 80.),
+        What::Script("Ada Lovelace".into()),
+    )];
+    let signed = stamp(&Original::read(&pdf).unwrap(), &marks, &[], None).unwrap();
+    let doc = Document::load_mem(&signed).unwrap();
+    // Its own font, in the copy, the page's: every reader draws it alike.
+    let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
+    let resources = page.get(b"Resources").unwrap().as_dict().unwrap();
+    let fonts = resources.get(b"Font").unwrap().as_dict().unwrap();
+    let font = doc.get_dictionary(fonts.get(b"OhpScript").unwrap().as_reference().unwrap());
+    let font = font.unwrap();
+    assert_eq!(
+        font.get(b"Subtype").unwrap().as_name().unwrap(),
+        b"TrueType"
+    );
+    let described = font.get(b"FontDescriptor").unwrap().as_reference().unwrap();
+    assert!(doc.get_dictionary(described).unwrap().has(b"FontFile2"));
+    // Read back as the letters typed, where it was put.
+    let page = crate::text::of_each(Arc::new(signed), &[0])
+        .pop()
+        .flatten()
+        .unwrap();
+    let words = page.form_words();
+    let ada = words.iter().find(|(t, _)| t == "Ada");
+    let ada = ada.unwrap_or_else(|| panic!("{words:?}"));
+    assert!((ada.1.x0 - 60.).abs() < 4., "{:?}", ada.1);
+    assert!(words.iter().any(|(t, _)| t == "Lovelace"), "{words:?}");
+}
+
+#[test]
+fn a_typed_signature_is_as_wide_as_its_script_s_letters() {
+    let wide = |t: &str| {
+        let [x0, _, x1, _] = bounds(&Mark::new(0, (10., 50.), What::Script(t.into())), None);
+        x1 - x0
+    };
+    // As the script sets them, not as Helvetica would: its capitals sweep.
+    assert!(
+        wide("MW") > 2. * wide("il"),
+        "{} {}",
+        wide("MW"),
+        wide("il")
+    );
+    assert!(wide("Ada Lovelace") > wide("Ada"));
+    assert_eq!(What::Script("A".into()).kind(), Kind::Signature);
+}
+
+#[test]
+fn a_typed_signature_fits_a_field_as_a_signature_does() {
+    let fitted = |field: [f32; 4]| {
+        let put = Mark::new(
+            0,
+            (field[0] + 5., field[1] + 5.),
+            What::Script("Ada Lovelace".into()),
+        );
+        let [x0, y0, x1, y1] = bounds(&fit_to(put, field, None), None);
+        assert!(
+            x0 >= field[0] && x1 <= field[2] && y0 >= field[1] && y1 <= field[3],
+            "{:?} in {field:?}",
+            [x0, y0, x1, y1]
+        );
+        [x0, y0, x1, y1]
+    };
+    // Made smaller to fit a small one, larger to fill a large one: across
+    // it, or up it.
+    fitted([100., 100., 160., 112.]);
+    let [x0, y0, x1, y1] = fitted([100., 100., 400., 160.]);
+    assert!(x1 - x0 > 250. || y1 - y0 > 50., "{:?}", [x0, y0, x1, y1]);
 }

@@ -774,6 +774,29 @@ impl Page {
             .map_or(0., |run| run[0] as f32 / 2.)
     }
 
+    /// The page's words, as a form's blanks are found by them: each with
+    /// its box, from its ascent to its descent, a run of underscores a
+    /// word of its own, as the blank it is.
+    #[cfg(feature = "sign")]
+    pub fn form_words(&self) -> Vec<(String, Rect)> {
+        let mut out = Vec::new();
+        for (y, words) in self.text_lines() {
+            for w in words {
+                let blank = |&g: &usize| self.glyphs[g].text.chars().all(|c| c == '_');
+                for run in w.glyphs.chunk_by(|a, b| blank(a) == blank(b)) {
+                    let g = || run.iter().map(|&g| &self.glyphs[g]);
+                    let size = f64::from(g().map(|g| g.size).fold(0., f32::max));
+                    let x0 = g().map(|g| g.x0).fold(f32::MAX, f32::min);
+                    let x1 = g().map(|g| g.x1).fold(f32::MIN, f32::max);
+                    let y = f64::from(y);
+                    let rect = Rect::new(x0.into(), y - 0.8 * size, x1.into(), y + 0.2 * size);
+                    out.push((g().map(|g| g.text.as_str()).collect(), rect));
+                }
+            }
+        }
+        out
+    }
+
     /// Lines top to bottom, each its baseline and its words left to right.
     fn text_lines(&self) -> Vec<(f32, Vec<Word>)> {
         let g = &self.glyphs;

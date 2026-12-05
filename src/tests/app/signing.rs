@@ -431,7 +431,7 @@ fn done_just_after_the_wheel_keeps_the_copy_as_sized() {
     click(&mut app, 20, 10);
     mouse(&mut app, MouseEventKind::ScrollUp, 22, 10);
     let s = app.signing.as_ref().unwrap();
-    let want = crate::sign::stamp(&s.original, &s.marks, s.signature.as_ref()).unwrap();
+    let want = crate::sign::stamp(&s.original, &s.marks, &[], s.signature.as_ref()).unwrap();
     press(&mut app, &[KeyCode::Enter, KeyCode::Enter]);
     finish(&mut app);
     let kept = dir.path().join("deck-signed.pdf");
@@ -457,4 +457,223 @@ fn another_file_opened_while_annotating_ends_annotating() {
     assert!(app.signing.is_none());
     finish(&mut app);
     assert_eq!(app.deck.pages, 2);
+}
+
+/// An app annotating `pdf`, keeping nothing where ohp runs.
+fn annotating(pdf: &[u8]) -> (tempfile::TempDir, App) {
+    let (dir, mut app) = app_with(pdf, Look::Image);
+    press(&mut app, &[KeyCode::Char('A')]);
+    let s = app.signing.as_mut().unwrap();
+    s.kept_in = Some(dir.path().join("kept"));
+    s.sizes = crate::sign::Sizes::default();
+    (dir, app)
+}
+
+fn answers(app: &App) -> Vec<(String, crate::form::Answer)> {
+    app.signing.as_ref().unwrap().answers.clone()
+}
+
+/// The values of the copy's fields, by name.
+fn filled(app: &App, name: &str) -> Vec<String> {
+    let copy = std::fs::read(&app.signing.as_ref().unwrap().copy).unwrap();
+    let doc = lopdf::Document::load_mem(&copy).unwrap();
+    let fields = crate::form::read_doc(&doc);
+    fields.into_iter().find(|f| f.name == name).unwrap().value
+}
+
+#[test]
+fn a_click_on_a_check_box_or_radio_button_switches_it() {
+    use crate::form::Answer;
+    let (_dir, mut app) = annotating(&fixture::form());
+    // `agree`, whatever tool is picked.
+    click(&mut app, 32, 16);
+    assert_eq!(answers(&app), [("agree".into(), Answer::On(true))]);
+    assert!(
+        app.notice.as_deref().unwrap_or("").starts_with("agree on"),
+        "{:?}",
+        app.notice
+    );
+    assert_eq!(filled(&app, "agree"), ["Yes"]);
+    click(&mut app, 32, 16);
+    assert_eq!(
+        answers(&app).last(),
+        Some(&("agree".into(), Answer::On(false)))
+    );
+    assert!(filled(&app, "agree").is_empty());
+    // `role`'s second button, `staff`.
+    click(&mut app, 47, 20);
+    assert_eq!(
+        answers(&app).last(),
+        Some(&("role".into(), Answer::Text("staff".into())))
+    );
+    assert_eq!(filled(&app, "role"), ["staff"]);
+    assert!(marks(&app).is_empty(), "filled, not drawn on");
+    // Taken back as what is put is.
+    press(&mut app, &[KeyCode::Char('u')]);
+    assert_eq!(answers(&app).len(), 2);
+    assert!(filled(&app, "role").is_empty());
+}
+
+#[test]
+fn a_text_field_clicked_is_typed_in_and_filled_on_enter() {
+    let (_dir, mut app) = annotating(&fixture::form());
+    press(&mut app, &[KeyCode::Char('2')]);
+    click(&mut app, 50, 6);
+    assert_eq!(typing_text(&app), "");
+    for c in "Ada Lovelace".chars() {
+        press(&mut app, &[KeyCode::Char(c)]);
+    }
+    press(&mut app, &[KeyCode::Enter]);
+    finish(&mut app);
+    assert!(marks(&app).is_empty());
+    assert_eq!(filled(&app, "name"), ["Ada Lovelace"]);
+    // Clicked again, what it holds is offered to type over.
+    click(&mut app, 50, 6);
+    assert_eq!(typing_text(&app), "Ada Lovelace");
+    press(&mut app, &[KeyCode::Esc]);
+    // The date, picked, fills it with today's.
+    press(&mut app, &[KeyCode::Char('3')]);
+    click(&mut app, 50, 6);
+    assert_eq!(
+        answers(&app).last().unwrap().1,
+        crate::form::Answer::Text(crate::sign::today())
+    );
+}
+
+#[test]
+fn a_drop_down_offers_its_options_and_refuses_others() {
+    let (_dir, mut app) = annotating(&fixture::form());
+    click(&mut app, 75, 20);
+    assert_eq!(typing_text(&app), "Canada");
+    press(&mut app, &[KeyCode::Tab]);
+    assert_eq!(typing_text(&app), "USA");
+    press(&mut app, &[KeyCode::Tab]);
+    assert_eq!(typing_text(&app), "Mexico");
+    press(&mut app, &[KeyCode::Enter]);
+    finish(&mut app);
+    assert_eq!(filled(&app, "country"), ["MX"]);
+    click(&mut app, 75, 20);
+    assert_eq!(typing_text(&app), "Mexico");
+    for _ in 0..6 {
+        press(&mut app, &[KeyCode::Backspace]);
+    }
+    for c in "France".chars() {
+        press(&mut app, &[KeyCode::Char(c)]);
+    }
+    press(&mut app, &[KeyCode::Enter]);
+    assert!(
+        app.notice.as_deref().unwrap_or("").contains("no option"),
+        "{:?}",
+        app.notice
+    );
+    assert!(
+        app.signing.as_ref().unwrap().typing.is_some(),
+        "still typing"
+    );
+}
+
+#[test]
+fn a_read_only_field_is_said_to_be_and_left() {
+    let (_dir, mut app) = annotating(&fixture::form());
+    // Typed in, as text: a signature may still be put over it, as on paper.
+    press(&mut app, &[KeyCode::Char('2')]);
+    click(&mut app, 45, 28);
+    assert!(
+        app.notice.as_deref().unwrap_or("").contains("read-only"),
+        "{:?}",
+        app.notice
+    );
+    assert!(answers(&app).is_empty() && marks(&app).is_empty());
+}
+
+#[test]
+fn what_is_put_in_a_blank_printed_on_a_form_fits_it() {
+    let (_dir, mut app) = annotating(&fixture::printed());
+    // In the name's underscores, 75 to 197 across, about 47 to 62 down.
+    press(&mut app, &[KeyCode::Char('2')]);
+    click(&mut app, 40, 8);
+    for c in "Ada".chars() {
+        press(&mut app, &[KeyCode::Char(c)]);
+    }
+    press(&mut app, &[KeyCode::Enter]);
+    finish(&mut app);
+    let put = marks(&app);
+    let (x, y) = put[0].at;
+    assert!(
+        (x - 77.).abs() < 1. && (y - 54.5).abs() < 2.,
+        "at the blank's left edge: {x} {y}"
+    );
+    // In the box to tick, 48 to 58 across and 91 to 101 down: its middle.
+    press(&mut app, &[KeyCode::Char('4')]);
+    click(&mut app, 16, 14);
+    let put = marks(&app);
+    assert_eq!(put[1].what, What::Check);
+    let (x, y) = put[1].at;
+    assert!((x - 53.).abs() < 0.01 && (y - 96.).abs() < 0.01, "{x} {y}");
+}
+
+#[test]
+fn a_typed_signature_and_initials_offer_the_name_typed_before() {
+    let (dir, mut app) = signing();
+    crate::sign::remember(Some(&dir.path().join("kept")), "Ada Lovelace");
+    // 7: the name, as a signature, in a script.
+    press(&mut app, &[KeyCode::Char('7')]);
+    click(&mut app, 20, 10);
+    assert_eq!(typing_text(&app), "Ada Lovelace");
+    press(&mut app, &[KeyCode::Enter]);
+    finish(&mut app);
+    assert_eq!(marks(&app)[0].what, What::Script("Ada Lovelace".into()));
+    // 8: its initials.
+    press(&mut app, &[KeyCode::Char('8')]);
+    click(&mut app, 20, 20);
+    assert_eq!(typing_text(&app), "AL");
+    press(&mut app, &[KeyCode::Enter]);
+    finish(&mut app);
+    assert_eq!(marks(&app)[1].what, What::Script("AL".into()));
+    // Taken back as any put.
+    press(&mut app, &[KeyCode::Char('u')]);
+    assert_eq!(marks(&app).len(), 1);
+}
+
+#[test]
+fn a_click_on_one_of_a_row_of_check_boxes_ticks_that_one() {
+    use crate::form::Answer;
+    let (_dir, mut app) = annotating(&fixture::ticks());
+    // The third box, 200 to 212 across.
+    click(&mut app, 63, 20);
+    assert_eq!(answers(&app), [("pick".into(), Answer::Text("3".into()))]);
+    assert_eq!(filled(&app, "pick"), ["3"]);
+    // The first, then: only it ticked.
+    click(&mut app, 32, 20);
+    assert_eq!(filled(&app, "pick"), ["1"]);
+    // Clicked again, off.
+    click(&mut app, 32, 20);
+    assert!(filled(&app, "pick").is_empty());
+}
+
+#[test]
+fn only_text_typed_and_taken_is_offered_as_a_name_again() {
+    let (dir, mut app) = annotating(&fixture::form());
+    let kept = dir.path().join("kept");
+    crate::sign::remember(Some(&kept), "Ada Lovelace");
+    // An option picked of a drop-down.
+    click(&mut app, 75, 20);
+    press(&mut app, &[KeyCode::Tab, KeyCode::Tab, KeyCode::Enter]);
+    finish(&mut app);
+    assert_eq!(filled(&app, "country"), ["MX"]);
+    // Text refused: more letters than the comb has cells.
+    press(&mut app, &[KeyCode::Char('2')]);
+    click(&mut app, 45, 11);
+    for c in "1234567".chars() {
+        press(&mut app, &[KeyCode::Char(c)]);
+    }
+    press(&mut app, &[KeyCode::Enter]);
+    press(&mut app, &[KeyCode::Esc]);
+    // Initials put.
+    press(&mut app, &[KeyCode::Char('8')]);
+    click(&mut app, 120, 35);
+    assert_eq!(typing_text(&app), "AL");
+    press(&mut app, &[KeyCode::Enter]);
+    finish(&mut app);
+    assert_eq!(crate::sign::typed(Some(&kept)), ["Ada Lovelace"]);
 }

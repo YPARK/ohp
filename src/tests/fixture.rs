@@ -198,3 +198,9 @@ echo 'request id is Office-7 (1 file(s))'
 "#,
     )
 }
+
+#[cfg(feature = "sign")]
+#[path = "fixture/forms.rs"]
+mod forms;
+#[cfg(feature = "sign")]
+pub use forms::{form, printed, printed_twice, ticks};

@@ -9,6 +9,11 @@
 //! fitted to it. `enter` or `esc` asks what to call the copy, its name
 //! with `-signed` added, the `signed` picked to type over.
 //!
+//! A click on a form's field fills it, as a reader does: a check box or
+//! radio button switched, text typed in, a drop-down's options offered on
+//! Tab; its value written in the copy, taken back with `u` as a mark is.
+//! On a printed form, what is put in a blank printed on it is fitted to it.
+//!
 //! The signature is the one kept from the last picked, or `$OHP_SIGNATURE`;
 //! with none, or on `N`, an image of one is picked, a PNG or a photo of it
 //! on paper, and kept for next time.
@@ -20,6 +25,8 @@ use super::draw::{row_line, side_block};
 use super::field::Field;
 use super::{App, View};
 use crate::browse::Browser;
+use crate::form::detect::Blanks;
+use crate::form::{self, Answer, FormField};
 use crate::render;
 use crate::sign::{self, Kind, Mark, Signature, Sizes, What};
 use ratatui::Frame;
@@ -40,17 +47,22 @@ pub(super) enum Tool {
     Check,
     Cross,
     Dot,
+    /// The name, and its initials, typed and set in a script.
+    Typed,
+    Initials,
 }
 
 impl Tool {
     /// In the palette's order, each picked by its number, from 1.
-    pub(super) const ALL: [Tool; 6] = [
+    pub(super) const ALL: [Tool; 8] = [
         Tool::Signature,
         Tool::Text,
         Tool::Date,
         Tool::Check,
         Tool::Cross,
         Tool::Dot,
+        Tool::Typed,
+        Tool::Initials,
     ];
 
     pub(super) fn name(self) -> &'static str {
@@ -61,13 +73,15 @@ impl Tool {
             Tool::Check => "✓",
             Tool::Cross => "✕",
             Tool::Dot => "●",
+            Tool::Typed => "typed name",
+            Tool::Initials => "initials",
         }
     }
 
     /// Which size it puts at.
     pub(super) fn kind(self) -> Kind {
         match self {
-            Tool::Signature => Kind::Signature,
+            Tool::Signature | Tool::Typed | Tool::Initials => Kind::Signature,
             Tool::Text | Tool::Date => Kind::Text,
             Tool::Check | Tool::Cross | Tool::Dot => Kind::Mark,
         }
@@ -85,7 +99,8 @@ const WHEEL_REST: Duration = Duration::from_millis(250);
 const PALETTE_TOP: u16 = 3;
 
 /// The keys the palette lists below the tools, and what each does.
-const KEYS: [(&str, &str); 9] = [
+const KEYS: [(&str, &str); 10] = [
+    ("field", "click to fill it"),
     ("drag", "move what is put"),
     ("wheel", "size what it is over"),
     ("[ ]", "smaller, larger"),
@@ -100,12 +115,23 @@ const KEYS: [(&str, &str); 9] = [
 /// A page, and a point on it, in points from its top left as it is shown.
 pub(super) type Spot = (usize, (f32, f32));
 
-/// Text being typed to put where it was clicked, and what Tab offers.
+/// Text being typed to put where it was clicked, or to fill the form's
+/// field `target` with, and what Tab offers.
 pub(super) struct Typing {
     spot: Spot,
     pub(super) field: Field,
     offers: Vec<String>,
     offered: usize,
+    target: Option<String>,
+    /// Set in a script, as a signature.
+    script: bool,
+}
+
+/// What was done, in the order it was: a mark put, or a field filled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Step {
+    Mark,
+    Fill,
 }
 
 /// What was put and is being dragged: where the drag began, on the page,
@@ -124,6 +150,14 @@ pub(super) struct Signing {
     pub(super) copy: PathBuf,
     /// What has been put, the last put last.
     pub(super) marks: Vec<Mark>,
+    /// The form's fields, as the PDF has them, and what they are filled
+    /// with, the last filled last.
+    pub(super) form: Vec<FormField>,
+    pub(super) answers: Vec<(String, Answer)>,
+    /// What was put and filled, in turn, to take back the last.
+    pub(super) steps: Vec<Step>,
+    /// Each page's blanks printed, found once it is put on.
+    pub(super) blanks: Blanks,
     pub(super) tool: Tool,
     pub(super) signature: Option<Signature>,
     /// The list open is picking the signature.
@@ -170,14 +204,27 @@ impl App {
         };
         let kept_in = self.config.clone();
         self.view = View::Present;
+        let form = form::read(&original);
+        let fill = if form.is_empty() {
+            ""
+        } else {
+            ", or a field to fill it"
+        };
         self.notice = Some(match sign::kept(kept_in.as_deref()) {
-            Some(_) => "click the page where your signature goes".into(),
-            None => "click the page where your signature goes, and pick an image of it".into(),
+            Some(_) => format!("click the page where your signature goes{fill}"),
+            None => {
+                format!("click the page where your signature goes, and pick an image of it{fill}")
+            }
         });
+        let blanks = Blanks::new(self.deck.data.clone(), &form);
         self.signing = Some(Box::new(Signing {
             original,
             copy: sign::copy_of(&self.deck.paths[0], sign::SIGNED),
             marks: Vec::new(),
+            form,
+            answers: Vec::new(),
+            steps: Vec::new(),
+            blanks,
             tool: Tool::Signature,
             signature: None,
             picking: false,
@@ -216,18 +263,49 @@ impl App {
                 KeyCode::Enter => {
                     let typing = s.typing.take().expect("typing");
                     let text = typing.field.text.trim().to_string();
-                    if !text.is_empty() {
-                        if !sign::settable(&text) {
-                            self.notice = Some(
-                                "only Latin letters are set in Helvetica: the rest show as ?"
-                                    .into(),
-                            );
-                        }
+                    // Kept to offer again: text typed and taken, not an
+                    // option picked, the date, or initials.
+                    let kept_in = s.kept_in.clone();
+                    let keep = |text: &str| {
                         if text != sign::today() {
-                            sign::remember(s.kept_in.as_deref(), &text);
+                            sign::remember(kept_in.as_deref(), text);
+                        }
+                    };
+                    if let Some(name) = &typing.target {
+                        let name = name.clone();
+                        let typed = s
+                            .form
+                            .iter()
+                            .any(|f| f.name == name && matches!(f.kind, form::Kind::Text { .. }));
+                        match self.fill_typed(&name, text.clone()) {
+                            Ok(()) if typed => keep(&text),
+                            Ok(()) => {}
+                            // Typed again, or let be with esc.
+                            Err(_) => {
+                                if let Some(s) = &mut self.signing {
+                                    s.typing = Some(typing);
+                                }
+                            }
+                        }
+                    } else if !text.is_empty() {
+                        if !sign::settable(&text) {
+                            let font = match typing.script {
+                                true => "the script",
+                                false => "Helvetica",
+                            };
+                            self.notice = Some(format!(
+                                "only Latin letters are set in {font}: the rest show as ?"
+                            ));
+                        }
+                        if s.tool != Tool::Initials {
+                            keep(&text);
                         }
                         let (page, at) = typing.spot;
-                        self.put(Mark::new(page, at, What::Text(text)));
+                        let what = match typing.script {
+                            true => What::Script(text),
+                            false => What::Text(text),
+                        };
+                        self.put(Mark::new(page, at, what));
                     }
                 }
                 KeyCode::Esc => s.typing = None,
@@ -248,7 +326,7 @@ impl App {
         }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
-            KeyCode::Esc | KeyCode::Enter if s.marks.is_empty() => {
+            KeyCode::Esc | KeyCode::Enter if s.steps.is_empty() => {
                 self.signing = None;
                 self.notice = Some("nothing put".into());
             }
@@ -258,7 +336,7 @@ impl App {
                 let added = sign::SIGNED.chars().count();
                 s.naming = Some(Field::picking(&name, stem - added, stem));
             }
-            KeyCode::Char(c @ '1'..='6') => {
+            KeyCode::Char(c @ '1'..='8') => {
                 let n = c as usize - '1' as usize;
                 self.pick_tool(Tool::ALL[n]);
             }
@@ -276,15 +354,20 @@ impl App {
         true
     }
 
-    /// Take back what was put, or picked, last.
+    /// Take back what was put, or picked, or filled, last.
     fn take_back(&mut self) {
         let Some(s) = &mut self.signing else {
             return;
         };
-        match s.marks.pop() {
-            Some(_) => self.write_copy(),
-            None => self.notice = Some("nothing put to take back".into()),
+        match s.steps.pop() {
+            Some(Step::Mark) => _ = s.marks.pop(),
+            Some(Step::Fill) => _ = s.answers.pop(),
+            None => {
+                self.notice = Some("nothing put to take back".into());
+                return;
+            }
         }
+        self.write_copy();
     }
 
     /// Change what was put last, and the copy with it.
@@ -375,10 +458,17 @@ impl App {
                 moved: false,
             });
             s.marks.push(mark);
+            last_put(s);
             self.notice =
                 Some("picked · drag to move · wheel or [ ] to size · u takes it back".into());
             return;
         }
+        if self.field_click(page, point) {
+            return;
+        }
+        let Some(s) = &mut self.signing else {
+            return;
+        };
         let what = match s.tool {
             Tool::Signature => {
                 if s.signature.is_none() {
@@ -411,6 +501,30 @@ impl App {
                     field,
                     offers,
                     offered: 0,
+                    target: None,
+                    script: false,
+                });
+                self.notice = None;
+                return;
+            }
+            Tool::Typed | Tool::Initials => {
+                // The names typed before, or their initials, the last first.
+                let mut offers = sign::typed(s.kept_in.as_deref());
+                offers.retain(|t| *t != sign::today());
+                if s.tool == Tool::Initials {
+                    offers = offers.iter().map(|n| sign::initials(n)).collect();
+                    offers.dedup();
+                }
+                let field = offers
+                    .first()
+                    .map_or_else(Field::default, |o| Field::offered(o));
+                s.typing = Some(Typing {
+                    spot,
+                    field,
+                    offers,
+                    offered: 0,
+                    target: None,
+                    script: true,
                 });
                 self.notice = None;
                 return;
@@ -461,6 +575,7 @@ impl App {
         };
         let mark = s.marks.remove(i);
         s.marks.push(mark);
+        last_put(s);
         if self.resize_only(if up { STEP } else { 1. / STEP })
             && let Some(s) = &mut self.signing
         {
@@ -520,7 +635,166 @@ impl App {
         if let Some(s) = &mut self.signing {
             let mark = placed(s, mark);
             s.marks.push(mark);
+            s.steps.push(Step::Mark);
             self.write_copy();
+        }
+    }
+
+    /// A click at `point` on `page`, in a field of the form, as a reader
+    /// fills it: a check box switched, a radio button picked; text, or a
+    /// choice's options, offered to type; text the date, if it is picked.
+    /// Whether it was a field's: a signature's, and the signature or a
+    /// mark put in a text field, are put as on the page.
+    fn field_click(&mut self, page: usize, point: (f32, f32)) -> bool {
+        let Some(s) = &mut self.signing else {
+            return false;
+        };
+        let inside = |[x0, y0, x1, y1]: [f32; 4]| {
+            (x0..=x1).contains(&point.0) && (y0..=y1).contains(&point.1)
+        };
+        let hit = s.form.iter().find_map(|f| {
+            let w = f
+                .widgets
+                .iter()
+                .find(|w| w.page == page && inside(w.shown))?;
+            Some((f.clone(), w.export.clone()))
+        });
+        let Some((field, export)) = hit else {
+            return false;
+        };
+        let name = field.name.clone();
+        let typed = matches!(field.kind, form::Kind::Text { .. }) && s.tool == Tool::Text;
+        let fills = match field.kind {
+            form::Kind::Check | form::Kind::Radio | form::Kind::Choice { .. } => true,
+            form::Kind::Text { .. } => matches!(s.tool, Tool::Text | Tool::Date),
+            form::Kind::Signature | form::Kind::Button => false,
+        };
+        if !fills {
+            return false;
+        }
+        if field.read_only {
+            self.notice = Some(format!("{name:?} is read-only"));
+            return true;
+        }
+        let now = holds(s, &field);
+        let _ = match field.kind {
+            // One of a row of boxes, each on in a state of its own: that
+            // one ticked, or off if it was.
+            form::Kind::Check if field.export_values().len() > 1 => {
+                let export = export.unwrap_or_default();
+                match now.contains(&export) {
+                    true => self.fill(&name, Answer::On(false)),
+                    false => self.fill(&name, Answer::Text(export)),
+                }
+            }
+            form::Kind::Check => self.fill(&name, Answer::On(now.is_empty())),
+            form::Kind::Radio => self.fill(&name, Answer::Text(export.unwrap_or_default())),
+            form::Kind::Text { .. } if !typed => self.fill(&name, Answer::Text(sign::today())),
+            _ => {
+                let (offers, first) = match field.kind {
+                    form::Kind::Choice { .. } => {
+                        let labels: Vec<String> =
+                            field.options.iter().map(|o| o.label.clone()).collect();
+                        let label = |v: &String| {
+                            field
+                                .options
+                                .iter()
+                                .find(|o| &o.value == v || &o.label == v)
+                        };
+                        let first = now
+                            .first()
+                            .map(|v| label(v).map_or(v.clone(), |o| o.label.clone()));
+                        (labels, first)
+                    }
+                    _ => {
+                        let mut offers = sign::typed(s.kept_in.as_deref());
+                        if let Some(initials) = offers.first().map(|n| sign::initials(n))
+                            && initials.chars().count() > 1
+                            && !offers.contains(&initials)
+                        {
+                            offers.push(initials);
+                        }
+                        offers.push(sign::today());
+                        (offers, now.first().cloned())
+                    }
+                };
+                let offered = first
+                    .as_ref()
+                    .and_then(|f| offers.iter().position(|o| o == f))
+                    .unwrap_or(0);
+                s.typing = Some(Typing {
+                    spot: (page, point),
+                    field: first.as_deref().map_or_else(Field::default, Field::offered),
+                    offers,
+                    offered,
+                    target: Some(name),
+                    script: false,
+                });
+                self.notice = None;
+                Ok(())
+            }
+        };
+        true
+    }
+
+    /// Fill the field `name` with `text` typed: a list of many has the
+    /// option it names picked, or no longer; as `fill` says.
+    fn fill_typed(&mut self, name: &str, text: String) -> Result<(), String> {
+        let Some(s) = &self.signing else {
+            return Ok(());
+        };
+        let field = s.form.iter().find(|f| f.name == name);
+        let multi = field.filter(|f| matches!(f.kind, form::Kind::Choice { multi: true, .. }));
+        let answer = match multi {
+            Some(f) => {
+                let option = f
+                    .options
+                    .iter()
+                    .find(|o| o.value == text || o.label == text);
+                let mut picked = holds(s, f);
+                match option {
+                    Some(o) if picked.contains(&o.value) => picked.retain(|v| v != &o.value),
+                    Some(o) => picked.push(o.value.clone()),
+                    // Refused, as an option it has not.
+                    None => picked = vec![text],
+                }
+                Answer::Many(picked)
+            }
+            None => Answer::Text(text),
+        };
+        self.fill(name, answer)
+    }
+
+    /// Fill the field `name` with `answer`, and the copy with it; or say
+    /// why it cannot be.
+    fn fill(&mut self, name: &str, answer: Answer) -> Result<(), String> {
+        let Some(s) = &mut self.signing else {
+            return Ok(());
+        };
+        let answer = vec![(name.to_string(), answer)];
+        match form::check(&s.form, &answer) {
+            Ok(warnings) => {
+                s.answers.extend(answer);
+                s.steps.push(Step::Fill);
+                // ohp draws no button's state yet: what it is, said.
+                let set = match &s.answers.last().expect("filled").1 {
+                    Answer::On(true) => " on, as other readers show it".to_string(),
+                    Answer::On(false) => " off".to_string(),
+                    Answer::Text(t) if t.is_empty() => " cleared".to_string(),
+                    Answer::Text(t) => format!(": {t}"),
+                    Answer::Many(many) => format!(": {}", many.join(", ")),
+                };
+                let said = warnings
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| format!("{name}{set} · u takes it back"));
+                self.write_copy_saying(Some(said));
+                Ok(())
+            }
+            Err(why) => {
+                self.notice = Some(why.clone());
+                Err(why)
+            }
         }
     }
 
@@ -576,6 +850,7 @@ impl App {
             Some((page, at)) => {
                 let mark = placed(s, Mark::new(page, at, What::Signature));
                 s.marks.push(mark);
+                s.steps.push(Step::Mark);
                 self.write_copy_saying(Some(kept));
             }
             None => self.notice = Some(kept),
@@ -610,7 +885,7 @@ impl App {
             return Ok(());
         };
         sign::keep_sizes(s.kept_in.as_deref(), &s.sizes);
-        let pdf = sign::stamp(&s.original, &s.marks, s.signature.as_ref())?;
+        let pdf = sign::stamp(&s.original, &s.marks, &s.answers, s.signature.as_ref())?;
         crate::write(&s.copy, &pdf)?;
         s.wheeled = None;
         Ok(())
@@ -620,7 +895,7 @@ impl App {
     /// the copy last written is still being read.
     pub(super) fn annotated(&self) -> Option<Vec<u8>> {
         let s = self.signing.as_ref()?;
-        sign::stamp(&s.original, &s.marks, s.signature.as_ref()).ok()
+        sign::stamp(&s.original, &s.marks, &s.answers, s.signature.as_ref()).ok()
     }
 
     /// Done signing: the copy under the name typed, and said where it is.
@@ -656,7 +931,7 @@ impl App {
     /// under the name it has.
     pub(super) fn quit_signing(&mut self) {
         if let Some(s) = self.signing.take()
-            && !s.marks.is_empty()
+            && !s.steps.is_empty()
         {
             report(&s.copy);
         }
@@ -673,28 +948,67 @@ impl App {
             ));
         }
         if let Some(typing) = &s.typing {
-            return Some((
-                format!("text: {}", typing.field.shown()),
-                "type · tab your name, initials, the date · enter put · esc cancel",
-            ));
+            return Some(match &typing.target {
+                Some(name) => (
+                    format!("fill {name:?}: {}", typing.field.shown()),
+                    "type · tab what it can take · enter fill · esc cancel",
+                ),
+                None if typing.script => (
+                    format!("typed signature: {}", typing.field.shown()),
+                    "type · tab a name typed before · enter put · esc cancel",
+                ),
+                None => (
+                    format!("text: {}", typing.field.shown()),
+                    "type · tab your name, initials, the date · enter put · esc cancel",
+                ),
+            });
         }
         Some((
             format!(
-                "annotate · click puts the {} at {}% · {} put",
+                "annotate · click puts the {} at {}% · {} put · {} filled",
                 s.tool.name(),
                 percent(s.sizes.of(s.tool.kind())),
-                s.marks.len()
+                s.marks.len(),
+                s.answers.len()
             ),
-            "1-6 tool · drag move · wheel or [ ] size · u take back · P print · enter done",
+            "1-8 tool · drag move · wheel or [ ] size · u take back · P print · enter done",
         ))
     }
 }
 
 /// `mark` as it is put: at the size its kind is put at, unless fitted to
-/// a form field it was put in.
-fn placed(s: &Signing, mark: Mark) -> Mark {
+/// a form field it was put in, or a blank printed on the form; a ✓ ✕ ●
+/// in a box to tick in its middle.
+fn placed(s: &mut Signing, mark: Mark) -> Mark {
     let scale = s.sizes.of(mark.what.kind());
-    sign::place(&s.original, Mark { scale, ..mark }, s.signature.as_ref()).0
+    let (mark, field) = sign::place(&s.form, Mark { scale, ..mark }, s.signature.as_ref());
+    if field.is_some() {
+        return mark;
+    }
+    let blanks = s.blanks.on(mark.page);
+    sign::in_blank(mark.clone(), blanks, s.signature.as_ref()).map_or(mark, |(m, _)| m)
+}
+
+/// The mark put last made the step taken last, as it is picked.
+fn last_put(s: &mut Signing) {
+    if let Some(i) = s.steps.iter().rposition(|&step| step == Step::Mark) {
+        s.steps.remove(i);
+        s.steps.push(Step::Mark);
+    }
+}
+
+/// What field `f` holds now: what it was filled with last, else what the
+/// PDF gave it; a check box's value if on, else nothing.
+fn holds(s: &Signing, f: &FormField) -> Vec<String> {
+    let last = s.answers.iter().rev().find(|(name, _)| name == &f.name);
+    match last.map(|(_, a)| a) {
+        None => f.value.clone(),
+        Some(Answer::On(true)) => f.export_values().into_iter().take(1).collect(),
+        Some(Answer::On(false)) => Vec::new(),
+        Some(Answer::Text(t)) if t.is_empty() || t == "Off" => Vec::new(),
+        Some(Answer::Text(t)) => vec![t.clone()],
+        Some(Answer::Many(many)) => many.clone(),
+    }
 }
 
 /// A scale as a percent, as `115`.

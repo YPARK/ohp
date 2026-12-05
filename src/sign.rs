@@ -9,7 +9,14 @@
 //! itself is never changed: they are appended to a copy of it as an
 //! incremental update, its own bytes kept as they were, so a digital
 //! signature it carries stays valid.
+//!
+//! The values its form's fields are filled with, as `form` writes them,
+//! go in the same update.
 
+use crate::form::detect::{Blank, Kind as BlankKind};
+use crate::form::{self, Answer};
+
+mod script;
 use crate::write;
 use anyhow::{Context, bail};
 use image::ImageDecoder;
@@ -36,6 +43,8 @@ pub const SIGNED: &str = "signed";
 pub enum What {
     Signature,
     Text(String),
+    /// A name or initials, typed, set in a script as a signature.
+    Script(String),
     Check,
     Cross,
     Dot,
@@ -89,6 +98,11 @@ pub fn bounds(mark: &Mark, signature: Option<&Signature>) -> [f32; 4] {
             let w = 0.55 * size * t.chars().count() as f32;
             [u, v - size / 2., u + w, v + size / 2.]
         }
+        What::Script(t) => {
+            let size = script::SIZE * mark.scale;
+            let h = (script::UP + script::DOWN) * size;
+            [u, v - h / 2., u + script::width(t) * size, v + h / 2.]
+        }
         _ => {
             let half = MARK_SIZE * mark.scale / 2.;
             [u - half, v - half, u + half, v + half]
@@ -108,134 +122,79 @@ pub struct Field {
     pub shown: [f32; 4],
 }
 
-/// The form fields to sign or type in on `page`, in the order it lists
-/// them.
-pub fn fields(original: &Original, page: usize) -> Vec<Field> {
-    let doc = original.0.get_prev_documents();
-    let id = u32::try_from(page)
-        .ok()
-        .and_then(|n| doc.get_pages().get(&(n + 1)).copied());
-    id.map_or_else(Vec::new, |id| fields_on(doc, id))
+/// The fields of `form` to sign or type in on `page`, in the order it
+/// lists them: text fields, even read-only ones, signed over as on paper,
+/// and signature fields not signed.
+pub fn fields(form: &[form::FormField], page: usize) -> Vec<Field> {
+    let mut out = Vec::new();
+    for f in form {
+        let signature = match f.kind {
+            form::Kind::Signature => true,
+            form::Kind::Text { .. } => false,
+            _ => continue,
+        };
+        // Not one to put anything in: a signature field signed already.
+        if signature && !f.value.is_empty() {
+            continue;
+        }
+        let name = Some(f.name.clone()).filter(|n| !n.is_empty());
+        out.extend(f.widgets.iter().filter(|w| w.page == page).map(|w| Field {
+            name: name.clone(),
+            signature,
+            shown: w.shown,
+        }));
+    }
+    out
 }
 
-/// Each page's form fields to sign or type in, as `fields` lists them,
-/// the pages walked once.
-pub fn all_fields(original: &Original) -> Vec<Vec<Field>> {
-    let doc = original.0.get_prev_documents();
-    doc.get_pages()
-        .values()
-        .map(|&id| fields_on(doc, id))
-        .collect()
+/// The box, as `bounds` has boxes, of the field of `form` to sign or type
+/// in that is at `point` on `page`, as shown, or near it, if one is.
+pub fn field_at(form: &[form::FormField], page: usize, point: (f32, f32)) -> Option<[f32; 4]> {
+    near(fields(form, page).into_iter().map(|f| f.shown), point)
 }
 
-/// The form fields to sign or type in on the page `id` of `doc`.
-fn fields_on(doc: &Document, id: ObjectId) -> Vec<Field> {
-    let view = page_view(doc, id);
-    let annots = (doc.get_dictionary(id).ok())
-        .and_then(|page| page.get(b"Annots").ok())
-        .and_then(|annots| doc.dereference(annots).ok())
-        .and_then(|(_, annots)| annots.as_array().ok());
-    let Some(annots) = annots else {
-        return Vec::new();
-    };
-    annots
-        .iter()
-        .filter_map(|a| {
-            let widget = doc.dereference(a).ok()?.1.as_dict().ok()?;
-            let signature = match field_type(doc, widget)? {
-                b"Sig" => true,
-                b"Tx" => false,
-                _ => return None,
-            };
-            // Not one to put anything in: a signature field signed already,
-            // or one hidden, as a digital signature's often is.
-            let signed = signature && field_value(doc, widget, b"V").is_some();
-            let flags = widget.get(b"F").and_then(Object::as_i64).unwrap_or(0);
-            if signed || flags & (HIDDEN | NO_VIEW) != 0 {
-                return None;
-            }
-            let rect = widget.get(b"Rect").ok()?.as_array().ok()?;
-            let n: Vec<f32> = rect.iter().filter_map(|n| n.as_float().ok()).collect();
-            let [x0, y0, x1, y1] = <[f32; 4]>::try_from(n).ok()?;
-            if (x1 - x0).abs() < 1. || (y1 - y0).abs() < 1. {
-                return None;
-            }
-            let (a, b) = (view.shown((x0, y0)), view.shown((x1, y1)));
-            Some(Field {
-                name: field_name(doc, widget),
-                signature,
-                shown: [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)],
-            })
-        })
-        .collect()
-}
-
-/// The box, as `bounds` has boxes, of the form field to sign or type in
-/// that is at `point` on `page`, as shown, or near it, if one is.
-pub fn field_at(original: &Original, page: usize, (u, v): (f32, f32)) -> Option<[f32; 4]> {
-    // The field the point is in, else the nearest it is near.
+/// Of `boxes`, as `bounds` has boxes, the one `point` is in, else the
+/// nearest it is near, if one is.
+pub fn near(boxes: impl IntoIterator<Item = [f32; 4]>, (u, v): (f32, f32)) -> Option<[f32; 4]> {
     let away = |p: f32, from: f32, to: f32| (from - p).max(p - to).max(0.);
-    fields(original, page)
+    boxes
         .into_iter()
-        .map(|f| {
-            let [x0, y0, x1, y1] = f.shown;
-            (away(u, x0, x1).hypot(away(v, y0, y1)), f.shown)
-        })
+        .map(|b @ [x0, y0, x1, y1]| (away(u, x0, x1).hypot(away(v, y0, y1)), b))
         .filter(|(far, _)| *far <= NEAR)
         .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, shown)| shown)
+        .map(|(_, b)| b)
+}
+
+/// `mark` put in the blank printed on the form it is at or near, among
+/// `blanks` of its page, if it is: a ✓ ✕ ● in a box to tick, in its
+/// middle; a signature or text fitted to a blank to write on; and the
+/// blank.
+pub fn in_blank<'a>(
+    mark: Mark,
+    blanks: impl IntoIterator<Item = &'a Blank>,
+    signature: Option<&Signature>,
+) -> Option<(Mark, &'a Blank)> {
+    let ticks = !matches!(mark.what, What::Signature | What::Text(_) | What::Script(_));
+    let fitting: Vec<&Blank> = blanks
+        .into_iter()
+        .filter(|b| b.page == mark.page && ticks == (b.kind == BlankKind::Check))
+        .collect();
+    let shown = near(fitting.iter().map(|b| b.shown), mark.at)?;
+    let blank = *fitting.iter().find(|b| b.shown == shown)?;
+    let [x0, y0, x1, y1] = shown;
+    let mark = match ticks {
+        true => Mark {
+            at: ((x0 + x1) / 2., (y0 + y1) / 2.),
+            ..mark
+        },
+        false => fit_to(mark, shown, signature),
+    };
+    Some((mark, blank))
 }
 
 /// How near a field a click is taken to be in it, in points: as on the
 /// line a field is drawn above.
 const NEAR: f32 = 8.;
-
-/// A field's type, `/FT`, as its widget has it or a field above it does.
-fn field_type<'a>(doc: &'a Document, widget: &'a Dictionary) -> Option<&'a [u8]> {
-    field_value(doc, widget, b"FT")?.as_name().ok()
-}
-
-/// A field's `key`, as its widget has it or a field above it does.
-fn field_value<'a>(doc: &'a Document, widget: &'a Dictionary, key: &[u8]) -> Option<&'a Object> {
-    let mut at = widget;
-    for _ in 0..16 {
-        if let Ok(value) = at.get(key) {
-            return doc.dereference(value).ok().map(|(_, v)| v);
-        }
-        let parent = at.get(b"Parent").ok()?;
-        at = doc.dereference(parent).ok()?.1.as_dict().ok()?;
-    }
-    None
-}
-
-/// An annotation's flags, `/F`: hidden, and not shown.
-const HIDDEN: i64 = 2;
-const NO_VIEW: i64 = 32;
-
-/// A field's whole name: its widget's `/T`, and those of the fields above
-/// it, joined by dots, as forms name them.
-fn field_name(doc: &Document, widget: &Dictionary) -> Option<String> {
-    let mut parts = Vec::new();
-    let mut at = widget;
-    for _ in 0..16 {
-        if let Some(t) = at
-            .get(b"T")
-            .ok()
-            .and_then(|t| lopdf::decode_text_string(t).ok())
-        {
-            parts.push(t);
-        }
-        let Some(parent) = at.get(b"Parent").ok().and_then(|p| doc.dereference(p).ok()) else {
-            break;
-        };
-        let Ok(parent) = parent.1.as_dict() else {
-            break;
-        };
-        at = parent;
-    }
-    parts.reverse();
-    (!parts.is_empty()).then(|| parts.join("."))
-}
 
 /// Where to put `signature`, and at what scale, to fit the field `field`,
 /// a box as `bounds` has boxes: as large as it is, a little inside it, its
@@ -254,15 +213,12 @@ fn fit(signature: &Signature, [x0, y0, x1, y1]: [f32; 4]) -> ((f32, f32), f32) {
 /// in one or near it, fitted to it, as `fit_to` fits it; else as it is.
 /// The field's box, if it was fitted to one.
 pub fn place(
-    original: &Original,
+    form: &[form::FormField],
     mark: Mark,
     signature: Option<&Signature>,
 ) -> (Mark, Option<[f32; 4]>) {
-    let fits = matches!(mark.what, What::Signature | What::Text(_));
-    match fits
-        .then(|| field_at(original, mark.page, mark.at))
-        .flatten()
-    {
+    let fits = matches!(mark.what, What::Signature | What::Text(_) | What::Script(_));
+    match fits.then(|| field_at(form, mark.page, mark.at)).flatten() {
         Some(field) => (fit_to(mark, field, signature), Some(field)),
         None => (mark, None),
     }
@@ -276,6 +232,18 @@ pub fn fit_to(mark: Mark, field: [f32; 4], signature: Option<&Signature>) -> Mar
         (What::Signature, Some(signature)) => {
             let (at, scale) = fit(signature, field);
             Mark { at, scale, ..mark }
+        }
+        (What::Script(t), _) => {
+            let [x0, y0, x1, y1] = field;
+            let (w, h) = (x1 - x0, y1 - y0);
+            let one = (script::width(t) * script::SIZE).max(1.);
+            let tall = (script::UP + script::DOWN) * script::SIZE;
+            let scale = (0.94 * w / one).min(0.9 * h / tall);
+            Mark {
+                at: (x0 + 0.03 * w, (y0 + y1) / 2.),
+                scale: scale.clamp(SMALLEST, LARGEST),
+                ..mark
+            }
         }
         (What::Text(_), _) => {
             let [x0, y0, _, y1] = field;
@@ -304,7 +272,7 @@ impl What {
     /// Which size it is put at.
     pub fn kind(&self) -> Kind {
         match self {
-            What::Signature => Kind::Signature,
+            What::Signature | What::Script(_) => Kind::Signature,
             What::Text(_) => Kind::Text,
             What::Check | What::Cross | What::Dot => Kind::Mark,
         }
@@ -539,7 +507,14 @@ pub fn copy_of(path: &Path, added: &str) -> PathBuf {
     let stem = path
         .file_stem()
         .map_or_else(|| "document".into(), |s| s.to_string_lossy().into_owned());
-    let added = added.trim().trim_start_matches(['-', '_', ' ']);
+    // Beside it: no folder, nor `.pdf` twice.
+    let added = added.trim().replace('/', "-");
+    let cut = added.len().saturating_sub(4);
+    let added = match added.get(cut..) {
+        Some(end) if end.eq_ignore_ascii_case(".pdf") => &added[..cut],
+        _ => &added,
+    };
+    let added = added.trim_start_matches(['-', '_', ' ']);
     let added = if added.is_empty() { SIGNED } else { added };
     path.with_file_name(format!("{stem}-{added}.pdf"))
 }
@@ -656,7 +631,7 @@ fn win_ansi(c: char) -> Option<u8> {
 }
 
 /// `text` as a PDF string in WinAnsi, a letter Helvetica lacks as `?`.
-fn pdf_string(text: &str) -> Vec<u8> {
+pub(crate) fn pdf_string(text: &str) -> Vec<u8> {
     let mut out = vec![b'('];
     for c in text.chars() {
         let b = win_ansi(c).unwrap_or(b'?');
@@ -672,7 +647,7 @@ fn pdf_string(text: &str) -> Vec<u8> {
 /// How a page as it is shown, in points from its top left, maps to the
 /// PDF's own space: `a b c d e f`, as `cm` takes it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct View([f32; 6]);
+pub(crate) struct View([f32; 6]);
 
 impl View {
     /// The view of a page whose crop box is `[x0, y0, x1, y1]`, turned
@@ -688,7 +663,7 @@ impl View {
     }
 
     /// Where the point `(x, y)` of the PDF is shown, as `at` has it turned.
-    fn shown(self, (x, y): (f32, f32)) -> (f32, f32) {
+    pub(crate) fn shown(self, (x, y): (f32, f32)) -> (f32, f32) {
         let [a, b, c, d, e, f] = self.0;
         let (x, y) = (x - e, y - f);
         let det = a * d - b * c;
@@ -711,7 +686,7 @@ impl View {
 }
 
 /// How page `page` of `doc` is shown: its crop box, turned as it says.
-fn page_view(doc: &Document, page: ObjectId) -> View {
+pub(crate) fn page_view(doc: &Document, page: ObjectId) -> View {
     let rotate = inherited(doc, page, b"Rotate")
         .and_then(|r| r.as_i64().ok())
         .unwrap_or(0);
@@ -719,7 +694,7 @@ fn page_view(doc: &Document, page: ObjectId) -> View {
 }
 
 /// `numbers` as a content stream writes them.
-fn numbers(numbers: &[f32]) -> String {
+pub(crate) fn numbers(numbers: &[f32]) -> String {
     let each = numbers.iter().map(|n| {
         let s = format!("{:.3}", if n.abs() < 0.0005 { 0. } else { *n });
         s.trim_end_matches('0').trim_end_matches('.').to_string()
@@ -781,16 +756,24 @@ impl Original {
         }
         Ok(Original(pdf))
     }
+
+    /// The PDF as it was read.
+    pub(crate) fn doc(&self) -> &Document {
+        self.0.get_prev_documents()
+    }
 }
 
-/// `original` with `marks` drawn on its pages, `signature` as each
-/// signature, appended to it as an incremental update.
+/// `original` with its form filled with `answers`, and `marks` drawn on
+/// its pages, `signature` as each signature, appended to it as an
+/// incremental update.
 pub fn stamp(
     original: &Original,
     marks: &[Mark],
+    answers: &[(String, Answer)],
     signature: Option<&Signature>,
 ) -> anyhow::Result<Vec<u8>> {
     let mut update = original.0.clone();
+    form::fill(&mut update, answers)?;
     let pages = update.get_prev_documents().get_pages();
     let doc = &mut update.new_document;
     let signs = marks.iter().any(|m| m.what == What::Signature);
@@ -808,6 +791,8 @@ pub fn stamp(
             "Encoding" => "WinAnsiEncoding",
         })
     });
+    let scripts = marks.iter().any(|m| matches!(m.what, What::Script(_)));
+    let script = scripts.then(|| script::embed(&mut update.new_document));
     for (&n, &page_id) in &pages {
         let on: Vec<&Mark> = marks.iter().filter(|m| m.page + 1 == n as usize).collect();
         if on.is_empty() {
@@ -839,6 +824,7 @@ pub fn stamp(
         };
         add(b"XObject", "OhpSignature", image);
         add(b"Font", "OhpHelvetica", helvetica);
+        add(b"Font", "OhpScript", script);
         let mut contents: Vec<Object> = match prev.get_dictionary(page_id)?.get(b"Contents") {
             Ok(Object::Reference(id)) => match prev.get_object(*id) {
                 Ok(Object::Array(parts)) => parts.clone(),
@@ -882,6 +868,14 @@ fn draw(ops: &mut Vec<u8>, view: View, mark: &Mark, signature: Option<&Signature
             // Halfway up a capital is about a third of the size above its foot.
             let tm = view.upright((u, v + size * 0.35), size, size);
             ops.extend(format!("q 0 g BT /OhpHelvetica 1 Tf {tm} Tm ").bytes());
+            ops.extend_from_slice(&pdf_string(t));
+            ops.extend(b" Tj ET Q\n");
+        }
+        What::Script(t) => {
+            let size = script::SIZE * mark.scale;
+            let top = v - (script::UP + script::DOWN) * size / 2.;
+            let tm = view.upright((u, top + script::UP * size), size, size);
+            ops.extend(format!("q 0 g BT /OhpScript 1 Tf {tm} Tm ").bytes());
             ops.extend_from_slice(&pdf_string(t));
             ops.extend(b" Tj ET Q\n");
         }
