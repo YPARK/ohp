@@ -19,6 +19,8 @@ mod csl;
 mod embed;
 #[cfg(any(feature = "speech", feature = "summary"))]
 mod fetch;
+#[cfg(feature = "sign")]
+pub mod form;
 #[cfg(feature = "markdown")]
 mod html;
 #[cfg(feature = "summary")]
